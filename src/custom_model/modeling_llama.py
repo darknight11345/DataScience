@@ -1828,3 +1828,156 @@ class LlamaForSequenceClassification(LlamaPreTrainedModel):
             hidden_states=transformer_outputs.hidden_states,
             attentions=transformer_outputs.attentions,
         )
+        
+        
+#### tharani added below for the multitasking
+
+class LlamaForMultiTask(LlamaPreTrainedModel):
+    """
+    LLaMA with two heads:
+      - classification head (CrossEntropyLoss)
+      - regression head (MSELoss)
+
+    Forward accepts:
+      - `labels` (LongTensor)         -> classification labels
+      - `regression_labels` (Float)   -> regression targets
+      - `lambda_index` (LongTensor)   -> task routing for LoRA layers (pUmpKin)
+    """
+
+    _keys_to_ignore_on_load_missing = [r"lm_head.weight"]
+
+    def __init__(self, config: LlamaConfig, num_labels: int = 2, reg_loss_weight: float = 1.0):
+        super().__init__(config)
+        self.config = config
+
+        # backbone
+        self.model = LlamaModel(config)
+
+        # heads
+        hidden_size = config.hidden_size
+        self.dropout = nn.Dropout(getattr(config, "hidden_dropout_prob", 0.0))
+        self.classifier = nn.Linear(hidden_size, num_labels)
+        self.regressor = nn.Linear(hidden_size, 1)
+
+        # hyper for combining losses (regression scale)
+        self.reg_loss_weight = float(reg_loss_weight)
+
+        # init weights in same style as other classes
+        self.post_init()
+
+    def get_input_embeddings(self):
+        return self.model.embed_tokens
+
+    def set_input_embeddings(self, value):
+        self.model.embed_tokens = value
+
+    @add_start_docstrings_to_model_forward(LLAMA_INPUTS_DOCSTRING)
+    def forward(
+        self,
+        input_ids: torch.LongTensor = None,
+        attention_mask: Optional[torch.Tensor] = None,
+        position_ids: Optional[torch.LongTensor] = None,
+        past_key_values: Optional[List[torch.FloatTensor]] = None,
+        inputs_embeds: Optional[torch.FloatTensor] = None,
+        labels: Optional[torch.LongTensor] = None,
+        regression_labels: Optional[torch.FloatTensor] = None,
+        lambda_index: Optional[torch.LongTensor] = None,
+        statistics: Optional[Dict[str, torch.Tensor]] = None,
+        use_cache: Optional[bool] = None,
+        output_attentions: Optional[bool] = None,
+        output_hidden_states: Optional[bool] = None,
+        return_dict: Optional[bool] = True,
+    ) -> Union[Tuple, Dict]:
+        """
+        Returns (if return_dict=True) a dict with keys:
+          - loss (optional)
+          - logits (classification logits)
+          - pred_reg (regression predictions)
+          - hidden_states, attentions, past_key_values (from backbone)
+        """
+
+        return_dict = return_dict if return_dict is not None else self.config.use_return_dict
+
+        # forward through backbone; pass lambda_index/statistics so LoRA layers can use them
+        transformer_outputs = self.model(
+            input_ids=input_ids,
+            attention_mask=attention_mask,
+            position_ids=position_ids,
+            past_key_values=past_key_values,
+            inputs_embeds=inputs_embeds,
+            lambda_index=lambda_index,
+            statistics=statistics,
+            use_cache=use_cache,
+            output_attentions=output_attentions,
+            output_hidden_states=output_hidden_states,
+            return_dict=True,
+        )
+
+        hidden_states = transformer_outputs.last_hidden_state  # (B, seq_len, H)
+
+        # pooling: last token (same as LlamaForSequenceClassification)
+        if input_ids is not None:
+            batch_size = input_ids.shape[0]
+        else:
+            batch_size = inputs_embeds.shape[0]
+
+        if self.config.pad_token_id is None and batch_size != 1:
+            # if no pad token, must have batch_size == 1
+            sequence_lengths = -1
+        else:
+            if self.config.pad_token_id is None:
+                sequence_lengths = -1
+            else:
+                if input_ids is not None:
+                    # find last non-pad token index for each example
+                    sequence_lengths = (
+                        torch.eq(input_ids, self.config.pad_token_id).int().argmax(-1) - 1
+                    ).to(hidden_states.device)
+                else:
+                    sequence_lengths = -1
+
+        # select last token hidden state per sample
+        pooled = hidden_states[torch.arange(batch_size, device=hidden_states.device), sequence_lengths]
+        pooled = self.dropout(pooled)  # (B, H)
+
+        # heads
+        logits = self.classifier(pooled)              # (B, num_labels)
+        pred_reg = self.regressor(pooled).squeeze(-1) # (B,)
+
+        loss = None
+        loss_clf = None
+        loss_reg = None
+
+        # compute losses when labels provided
+        if labels is not None:
+            labels = labels.to(logits.device)
+            loss_fct_clf = CrossEntropyLoss()
+            loss_clf = loss_fct_clf(logits.view(-1, self.classifier.out_features), labels.view(-1))
+
+        if regression_labels is not None:
+            regression_labels = regression_labels.to(pred_reg.device).float()
+            loss_fct_reg = MSELoss()
+            loss_reg = loss_fct_reg(pred_reg.view(-1), regression_labels.view(-1))
+
+        # combine losses if both present
+        if loss_clf is not None and loss_reg is not None:
+            loss = loss_clf + self.reg_loss_weight * loss_reg
+        elif loss_clf is not None:
+            loss = loss_clf
+        elif loss_reg is not None:
+            loss = self.reg_loss_weight * loss_reg
+
+        if not return_dict:
+            outputs = (logits, pred_reg) + transformer_outputs[1:]  # keep past/hidden/attn same ordering
+            return ((loss,) + outputs) if loss is not None else outputs
+
+        # return as a dict (includes backbone outputs)
+        return {
+            "loss": loss,
+            "logits": logits,
+            "pred_reg": pred_reg,
+            "past_key_values": transformer_outputs.past_key_values,
+            "hidden_states": transformer_outputs.hidden_states,
+            "attentions": transformer_outputs.attentions,
+        }
+

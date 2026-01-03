@@ -263,6 +263,34 @@ def arg_parser():
 
     return parser.parse_args()
 
+# tharani added the class as replcament for seq2seq data collator
+class MultiTaskCollator(transformers.DataCollatorForSeq2Seq):
+    def __call__(self, batch):
+        output = super().__call__(batch)
+
+        # classification → labels
+        if "labels" in batch[0] and batch[0]["labels"] is not None:
+            output["labels"] = torch.tensor(
+                [example["labels"] for example in batch],
+                dtype=torch.long
+            )
+
+        # regression → regression_labels
+        if "regression_labels" in batch[0] and batch[0]["regression_labels"] is not None:
+            output["regression_labels"] = torch.tensor(
+                [example["regression_labels"] for example in batch],
+                dtype=torch.float
+            )
+
+        # MLoRA routing → lambda_index
+        if "lambda_index" in batch[0]:
+            output["lambda_index"] = torch.tensor(
+                [example["lambda_index"] for example in batch],
+                dtype=torch.long
+            )
+
+        return output
+
 
 def train(
     base_model: str = "",
@@ -307,7 +335,8 @@ def train(
 ):
     use_wandb = wandb_project is not None
     add_filehandler(logger, os.path.join(output_dir, "logging"))
-    if "llama" in base_model and adapter_name.lower() in ["mlora", "moelora"]:
+   '''  --tharani commented
+   if "llama" in base_model and adapter_name.lower() in ["mlora", "moelora"]:
         model = LlamaForCausalLM.from_pretrained(
             base_model,
             torch_dtype=torch.bfloat16,
@@ -318,6 +347,13 @@ def train(
             torch_dtype=torch.bfloat16,
             trust_remote_code=True,
         )
+    '''
+    model = LlamaForMultiTask.from_pretrained(
+    base_model,
+    torch_dtype=torch.bfloat16,
+    num_labels=NUM_CLASSES,     # classification classes
+    reg_loss_weight=1.0,        # tune this
+)
 
     if model.config.model_type == "llama":
         if "Llama-3" in base_model:
@@ -420,7 +456,22 @@ def train(
             ]  # could be sped up, probably
 
         if adapter_name.lower() in ["mlora", "moelora"]:
-            tokenized_full_prompt["lambda_index"] = data_point["task_id"]
+        
+                # regression
+          if "regression_value" in data_point:
+              tokenized_full_prompt["regression_labels"] = float(data_point["regression_value"])
+      
+          # classification
+          if "classification_label" in data_point:
+              tokenized_full_prompt["labels"] = int(data_point["classification_label"])
+      
+          # routing (required for MLoRA)
+          if "task_id" in data_point:
+              tokenized_full_prompt["lambda_index"] = int(data_point["task_id"])
+          
+        
+            #tokenized_full_prompt["lambda_index"] = data_point["task_id"]  ### tharani commented
+          
         return tokenized_full_prompt
 
     if cache_dir is not None and os.path.exists(os.path.join(cache_dir, "train")):
@@ -435,7 +486,7 @@ def train(
             data["train"]
             .shuffle()
             .map(
-                partial(generate_and_tokenize_prompt, debug_tokenization=tokenizer),
+                partial(generate_and_tokenize_prompt, debug_tokenization=True), # changed the debug_tokenization value from tokenizer to false
                 batched=False,
                 desc="Tokenizing train data",
                 num_proc=4,
@@ -470,9 +521,15 @@ def train(
             report_to=(["wandb", "tensorboard"] if use_wandb else ["tensorboard"]),
             run_name=wandb_run_name if use_wandb else None,
         ),
+        ''' tharani commented and below code
         data_collator=transformers.DataCollatorForSeq2Seq(
             tokenizer, return_tensors="pt", padding=True, max_length=cutoff_len
         ),
+        '''
+        data_collator = MultiTaskCollator(
+            tokenizer, return_tensors="pt", padding=True, max_length=cutoff_len
+        )
+
     )
     trainer.train(resume_from_checkpoint=resume_from_checkpoint)
     save_pretrain(model, output_dir, prefix=["lora"])

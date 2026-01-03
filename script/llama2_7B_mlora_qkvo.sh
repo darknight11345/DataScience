@@ -1,8 +1,8 @@
 SCRIPT_PATH=mlora_finetune.py
-DATA_PATH=""    # .../commonsense_170k_taskid.json
+DATA_PATH="/home/ubuntu/MTL-LoRA/dataset/mlora_train.json"    # .../commonsense_170k_taskid.json
 CACHE_DIR=""    # Cache directory is not used in this script
-DEEPSPEED_CONFIG=config/ds2.json
-OUTPUT_PATH=""  # Output directory is not used in this script
+DEEPSPEED_CONFIG="/home/ubuntu/MTL-LoRA/config/ds2.json"    #config/ds2.json
+OUTPUT_PATH="/home/ubuntu/MTL-LoRA/output/"  # Output directory is not used in this script
 
 unset WANDB_RUN_ID
 unset WANDB_RUN_NAME
